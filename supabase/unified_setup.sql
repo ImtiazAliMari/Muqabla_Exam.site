@@ -190,7 +190,7 @@ BEGIN
     VALUES (
         new.id,
         new.email,
-        COALESCE(new.raw_user_meta_data->>'name', split_part(new.email, '@', 1)),
+        COALESCE(new.raw_user_meta_data->>'name', new.raw_user_meta_data->>'full_name', split_part(new.email, '@', 1)),
         CASE 
             WHEN new.email = 'imtiazalimari534@gmail.com' THEN 'admin'
             ELSE 'candidate'
@@ -217,7 +217,7 @@ INSERT INTO public.profiles (id, email, name, role, domicile, education, degree)
 SELECT 
     id,
     email,
-    COALESCE(raw_user_meta_data->>'name', split_part(email, '@', 1)),
+    COALESCE(raw_user_meta_data->>'name', raw_user_meta_data->>'full_name', split_part(email, '@', 1)),
     CASE 
         WHEN email = 'imtiazalimari534@gmail.com' THEN 'admin'
         ELSE 'candidate'

@@ -35,19 +35,22 @@ export default function App() {
   const [isReportOpen, setIsReportOpen] = useState(false);
   const [scoreSubmissionVersion, setScoreSubmissionVersion] = useState(0);
 
-  // Detect email confirmation from URL
+  // Detect email confirmation or OAuth errors from URL
   useEffect(() => {
     const searchParams = new URLSearchParams(window.location.search);
     const hash = window.location.hash;
 
-    const isConfirmedLink = 
-      searchParams.get('confirmed') === 'true' || 
-      hash.includes('type=signup') || 
-      hash.includes('type=email_change') || 
-      (hash.includes('access_token=') && !currentUser);
+    const isConfirmedLink =
+      searchParams.get('confirmed') === 'true' ||
+      hash.includes('type=signup') ||
+      hash.includes('type=email_change');
 
     if (isConfirmedLink) {
       setConfirmationNotice('Your email address has been verified successfully! Please log in to access your candidate dashboard.');
+      setIsLoginOpen(true);
+      window.history.replaceState({}, document.title, window.location.pathname);
+    } else if (searchParams.get('error_description')) {
+      setConfirmationNotice(null);
       setIsLoginOpen(true);
       window.history.replaceState({}, document.title, window.location.pathname);
     }

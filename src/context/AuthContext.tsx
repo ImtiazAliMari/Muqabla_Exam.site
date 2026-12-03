@@ -11,6 +11,7 @@ interface AuthContextType {
   isLoading: boolean;
   isAdmin: boolean;
   login: (email: string, password: string) => Promise<{ success: boolean; error?: string }>;
+  loginWithGoogle: () => Promise<{ success: boolean; error?: string }>;
   signUp: (email: string, password: string, name: string, domicile?: string) => Promise<{ success: boolean; error?: string; requiresEmailConfirmation?: boolean }>;
   resendVerificationEmail: (email: string) => Promise<{ success: boolean; error?: string }>;
   logout: () => Promise<void>;
@@ -36,9 +37,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
       // If profile does not exist in public.profiles yet, proactively upsert it
       const meta = authUser.user_metadata || {};
+      const resolvedName = meta.name || meta.full_name || authUser.email?.split('@')[0] || 'Candidate';
       const newProfile: CurrentUser = {
         id: authUser.id,
-        name: meta.name || authUser.email?.split('@')[0] || 'Candidate',
+        name: resolvedName,
         email: authUser.email || '',
         role: authUser.email === 'imtiazalimari534@gmail.com' ? 'admin' : 'candidate',
         province: meta.domicile || 'All Pakistan',
@@ -74,7 +76,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     const meta = authUser.user_metadata || {};
     return {
       id: authUser.id,
-      name: meta.name || authUser.email?.split('@')[0] || 'Candidate',
+      name: meta.name || meta.full_name || authUser.email?.split('@')[0] || 'Candidate',
       email: authUser.email || '',
       role: authUser.email === 'imtiazalimari534@gmail.com' ? 'admin' : 'candidate',
       province: meta.domicile || 'All Pakistan',
@@ -149,6 +151,38 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     } catch (err: any) {
       setIsLoading(false);
       return { success: false, error: err?.message || 'Login failed.' };
+    }
+  };
+
+  const loginWithGoogle = async (): Promise<{ success: boolean; error?: string }> => {
+    try {
+      if (typeof window !== 'undefined' && window.self !== window.top) {
+        return {
+          success: false,
+          error: 'Google Sign-In cannot open inside an embedded preview frame. Please open your website in a regular browser tab.',
+        };
+      }
+
+      const redirectUrl = typeof window !== 'undefined'
+        ? window.location.origin
+        : 'https://muqablamerit.site';
+
+      const { error } = await supabase.auth.signInWithOAuth({
+        provider: 'google',
+        options: {
+          redirectTo: redirectUrl,
+          queryParams: {
+            prompt: 'select_account',
+          },
+        },
+      });
+
+      if (error) {
+        return { success: false, error: error.message };
+      }
+      return { success: true };
+    } catch (err: any) {
+      return { success: false, error: err?.message || 'Google Sign-In failed.' };
     }
   };
 
@@ -263,6 +297,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         isLoading,
         isAdmin,
         login,
+        loginWithGoogle,
         signUp,
         resendVerificationEmail,
         logout,
