@@ -146,6 +146,7 @@ export interface ScoreSubmission {
   submittedAt: string;
   isFlagged: boolean;
   flagReason?: string;
+  isOwn?: boolean;
 }
 
 export interface ExamReport {

@@ -249,7 +249,7 @@ export const examService = {
   },
 };
 
-// Persistent candidate multi-exam score cache (cross-tab localStorage with sessionStorage & memory backup)
+// Persistent candidate multi-exam score cache (cross-tab localStorage with sessionStorage & memory backup — offline fallback only)
 const SCORE_STORAGE_KEY = 'muqabla_candidate_scores_vault';
 let memoryScores: ScoreSubmission[] = [];
 
@@ -304,6 +304,165 @@ function removeSessionScore(examId: string, userId: string) {
   }
 }
 
+type ServerScoreRecord = ScoreSubmission & { syncedToSupabase?: boolean };
+
+async function getAuthHeaders(): Promise<Record<string, string>> {
+  try {
+    const { data } = await supabase.auth.getSession();
+    const token = data?.session?.access_token;
+    if (token) {
+      return { Authorization: `Bearer ${token}` };
+    }
+  } catch {
+    // Session unavailable
+  }
+  return {};
+}
+
+async function fetchServerPublicScores(examId?: string): Promise<ServerScoreRecord[]> {
+  try {
+    const headers = await getAuthHeaders();
+    const url = examId
+      ? `/api/scores?examId=${encodeURIComponent(examId)}`
+      : '/api/scores';
+    const res = await fetch(url, { headers, cache: 'no-store' });
+    if (!res.ok) return [];
+    const payload = await res.json();
+    return Array.isArray(payload?.data) ? payload.data : [];
+  } catch {
+    return [];
+  }
+}
+
+async function fetchServerMyScores(examId?: string): Promise<ScoreSubmission[]> {
+  try {
+    const headers = await getAuthHeaders();
+    if (!headers.Authorization) return [];
+    const url = examId
+      ? `/api/scores/mine?examId=${encodeURIComponent(examId)}`
+      : '/api/scores/mine';
+    const res = await fetch(url, { headers, cache: 'no-store' });
+    if (!res.ok) return [];
+    const payload = await res.json();
+    return Array.isArray(payload?.data) ? payload.data : [];
+  } catch {
+    return [];
+  }
+}
+
+async function postScoreToServer(payload: {
+  examId: string;
+  candidateName: string;
+  obtainedMarks: number;
+  totalMarks: number;
+  province: string;
+  quotaCategory: string;
+  evidenceUrl?: string;
+  rollNumber?: string;
+  syncedToSupabase?: boolean;
+}): Promise<{ success: boolean; score?: ScoreSubmission; error?: string; status?: number }> {
+  try {
+    const authHeaders = await getAuthHeaders();
+    if (!authHeaders.Authorization) {
+      return { success: false, status: 401, error: 'Authentication session required.' };
+    }
+    const res = await fetch('/api/scores', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...authHeaders,
+      },
+      body: JSON.stringify(payload),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      return {
+        success: false,
+        status: res.status,
+        error: data?.error || `Server error (${res.status})`,
+      };
+    }
+    return { success: true, score: data?.score };
+  } catch (err: any) {
+    return { success: false, error: err?.message || 'Unable to reach shared score API' };
+  }
+}
+
+const syncingUsers = new Set<string>();
+
+async function syncPendingLocalScores(userId: string): Promise<void> {
+  if (!userId || syncingUsers.has(userId)) return;
+  const pending = getSessionScores().filter((s) => s.userId === userId);
+  if (pending.length === 0) return;
+
+  const headers = await getAuthHeaders();
+  if (!headers.Authorization) return;
+
+  syncingUsers.add(userId);
+  try {
+    for (const item of pending) {
+      const matchedExam = initialExams.find((e) => e.id === item.examId);
+      if (matchedExam?.isReadOnlyDemo) continue;
+      const res = await postScoreToServer({
+        examId: item.examId,
+        candidateName: item.userName || 'Candidate',
+        obtainedMarks: item.marksObtained,
+        totalMarks: item.totalMarks,
+        province: item.province || 'All Pakistan',
+        quotaCategory: item.quota || 'Open Merit',
+        evidenceUrl: item.evidenceUrl,
+        rollNumber: item.rollNumberMasked,
+        syncedToSupabase: false,
+      });
+      if (res.success) {
+        removeSessionScore(item.examId, userId);
+      }
+    }
+  } finally {
+    syncingUsers.delete(userId);
+  }
+}
+
+function getMergeKey(sub: ScoreSubmission, authUserId: string): string {
+  if (sub.isOwn || (authUserId && sub.userId === authUserId)) {
+    return `own::${sub.examId}::${authUserId || sub.userId}`;
+  }
+  if (sub.userId && sub.userId !== 'current_user' && !sub.userId.startsWith('anon_')) {
+    return `usr::${sub.examId}::${sub.userId}`;
+  }
+  return `id::${sub.examId}::${sub.id}`;
+}
+
+export function mergeScoreCollections(
+  lists: ScoreSubmission[][],
+  authUserId = ''
+): ScoreSubmission[] {
+  const byKey = new Map<string, ScoreSubmission>();
+  const ownExams = new Set<string>();
+
+  for (const list of lists) {
+    for (const sub of list) {
+      if (sub.isOwn || (authUserId && sub.userId === authUserId)) {
+        ownExams.add(sub.examId);
+      }
+    }
+  }
+
+  for (const list of lists) {
+    for (const sub of list) {
+      if (sub.userId === 'current_user' && ownExams.has(sub.examId)) {
+        continue;
+      }
+      const key = getMergeKey(sub, authUserId);
+      if (!byKey.has(key)) {
+        byKey.set(key, sub);
+      }
+    }
+  }
+
+  return Array.from(byKey.values());
+}
+
 async function ensureDependenciesExist(
   examId: string,
   candidateId: string,
@@ -355,11 +514,10 @@ async function ensureDependenciesExist(
 // ==========================================
 export const scoreService = {
   /**
-   * Fetches sanitized competition scores for an exam from the secure public_scores view.
-   * Strips roll numbers, CNICs, evidence URLs, moderation notes, and private identifiers.
+   * Fetches sanitized competition scores for an exam from Supabase and shared Node API.
+   * Guarantees distinct candidates never collide on empty IDs or isolate per browser.
    */
   async getScoresByExam(examId: string): Promise<{ data: ScoreSubmission[]; error?: string }> {
-    const sessionScores = getSessionScores().filter((s) => s.examId === examId);
     let authUserId = '';
     try {
       const { data: authData } = await supabase.auth.getUser();
@@ -368,104 +526,96 @@ export const scoreService = {
       // Unauthenticated visitor
     }
 
-    const { data, error } = await supabase
-      .from('public_scores')
-      .select('*')
-      .eq('exam_id', examId)
-      .order('obtained_marks', { ascending: false });
+    if (authUserId) {
+      await syncPendingLocalScores(authUserId);
+    }
 
-    if (error || !data || data.length === 0) {
-      // If public_scores view is not available or returned 0 rows, try direct scores table
+    const sessionScores = getSessionScores().filter((s) => s.examId === examId);
+    const benchmarkSubs = initialSubmissions.filter((s) => s.examId === examId);
+
+    const [publicRes, serverScores] = await Promise.all([
+      supabase
+        .from('public_scores')
+        .select('*')
+        .eq('exam_id', examId)
+        .order('obtained_marks', { ascending: false }),
+      fetchServerPublicScores(examId),
+    ]);
+
+    let dbSubs: ScoreSubmission[] = [];
+    let supabaseAvailable = !publicRes.error;
+
+    if (!publicRes.error && publicRes.data && publicRes.data.length > 0) {
+      dbSubs = publicRes.data.map((row) => ({
+        id: row.id,
+        examId: row.exam_id,
+        userId: row.candidate_id || (row.is_own ? (authUserId || 'current_user') : `anon_${row.id}`),
+        userName: row.candidate_name,
+        marksObtained: Number(row.obtained_marks),
+        totalMarks: Number(row.total_marks),
+        percentage: Number(((row.obtained_marks / row.total_marks) * 100).toFixed(1)),
+        province: row.domicile || row.province || 'All Pakistan',
+        quota: row.quota_category || 'Open Merit',
+        evidenceProvided: row.verification_status === 'Approved',
+        evidenceUrl: undefined,
+        evidenceStatus: row.verification_status === 'Approved' ? 'Verified' : 'Reported',
+        submittedAt: row.submitted_at || new Date().toISOString().replace('T', ' ').slice(0, 16),
+        isFlagged: false,
+        flagReason: undefined,
+        isOwn: Boolean(row.is_own || (authUserId && row.candidate_id === authUserId)),
+      }));
+    } else if (publicRes.error) {
+      // Try direct scores table if view isn't migrated
       try {
-        const { data: directData } = await supabase
+        const { data: directData, error: directError } = await supabase
           .from('scores')
           .select('*')
           .eq('exam_id', examId)
           .order('obtained_marks', { ascending: false });
 
-        if (directData && directData.length > 0) {
-          const directSubs: ScoreSubmission[] = directData.map((row) => ({
-            id: row.id,
-            examId: row.exam_id,
-            userId: row.candidate_id,
-            userName: row.candidate_name,
-            marksObtained: Number(row.obtained_marks),
-            totalMarks: Number(row.total_marks),
-            percentage: Number(((row.obtained_marks / row.total_marks) * 100).toFixed(1)),
-            province: row.province || 'All Pakistan',
-            quota: row.quota_category || 'Open Merit',
-            evidenceProvided: Boolean(row.evidence_url),
-            evidenceUrl: undefined,
-            evidenceStatus: row.verification_status === 'Approved' ? 'Verified' : 'Reported',
-            submittedAt: row.submitted_at || new Date().toISOString().replace('T', ' ').slice(0, 16),
-            isFlagged: false,
-          }));
-
-          for (const sub of sessionScores) {
-            if (
-              !directSubs.some(
-                (s) => s.id === sub.id || s.userId === sub.userId || s.userId === 'current_user'
-              )
-            ) {
-              directSubs.push(sub);
-            }
+        if (!directError) {
+          supabaseAvailable = true;
+          if (directData && directData.length > 0) {
+            dbSubs = directData.map((row) => ({
+              id: row.id,
+              examId: row.exam_id,
+              userId: row.candidate_id || `anon_${row.id}`,
+              userName: row.candidate_name,
+              marksObtained: Number(row.obtained_marks),
+              totalMarks: Number(row.total_marks),
+              percentage: Number(((row.obtained_marks / row.total_marks) * 100).toFixed(1)),
+              province: row.province || 'All Pakistan',
+              quota: row.quota_category || 'Open Merit',
+              evidenceProvided: Boolean(row.evidence_url),
+              evidenceUrl: undefined,
+              evidenceStatus: row.verification_status === 'Approved' ? 'Verified' : 'Reported',
+              submittedAt: row.submitted_at || new Date().toISOString().replace('T', ' ').slice(0, 16),
+              isFlagged: false,
+              isOwn: Boolean(authUserId && row.candidate_id === authUserId),
+            }));
           }
-          return { data: directSubs };
         }
       } catch {
         // Table unmigrated
       }
-
-      // Return only real session scores (and any explicitly seeded initialSubmissions if present)
-      const benchmarkSubs = initialSubmissions.filter((s) => s.examId === examId);
-      const merged: ScoreSubmission[] = [...sessionScores];
-      for (const b of benchmarkSubs) {
-        if (!merged.some((m) => m.userId === b.userId)) {
-          merged.push(b);
-        }
-      }
-      return { data: merged };
     }
 
-    const submissions: ScoreSubmission[] = (data || []).map((row) => ({
-      id: row.id,
-      examId: row.exam_id,
-      userId: row.candidate_id || (row.is_own ? (authUserId || 'current_user') : ''),
-      userName: row.candidate_name,
-      marksObtained: Number(row.obtained_marks),
-      totalMarks: Number(row.total_marks),
-      percentage: Number(((row.obtained_marks / row.total_marks) * 100).toFixed(1)),
-      province: row.domicile || row.province || 'All Pakistan',
-      quota: row.quota_category || 'Open Merit',
-      evidenceProvided: row.verification_status === 'Approved',
-      evidenceUrl: undefined,
-      evidenceStatus: row.verification_status === 'Approved' ? 'Verified' : 'Reported',
-      submittedAt: row.submitted_at || new Date().toISOString().replace('T', ' ').slice(0, 16),
-      isFlagged: false,
-      flagReason: undefined,
-    }));
+    const filteredServerScores = supabaseAvailable && dbSubs.length > 0
+      ? serverScores.filter((s) => !s.syncedToSupabase)
+      : serverScores;
 
-    // Merge fallback session submissions only if not already present in Supabase result
-    for (const sub of sessionScores) {
-      const alreadyInDb = submissions.some(
-        (s) =>
-          s.id === sub.id ||
-          (s.userId && (s.userId === sub.userId || s.userId === 'current_user'))
-      );
-      if (!alreadyInDb) {
-        submissions.push(sub);
-      }
-    }
+    const merged = mergeScoreCollections(
+      [dbSubs, filteredServerScores, benchmarkSubs, sessionScores],
+      authUserId
+    ).sort((a, b) => b.marksObtained - a.marksObtained);
 
-    return { data: submissions };
+    return { data: merged };
   },
 
   /**
-   * Fetches all active public submissions for global activity benchmarking.
-   * Uses the secure public_scores view to prevent any information leakage.
+   * Fetches all active public submissions across Supabase and shared Node API.
    */
   async getAllSubmissions(): Promise<{ data: ScoreSubmission[]; error?: string }> {
-    const sessionScores = getSessionScores();
     let authUserId = '';
     try {
       const { data: authData } = await supabase.auth.getUser();
@@ -474,81 +624,78 @@ export const scoreService = {
       // Unauthenticated visitor
     }
 
-    try {
-      const { data, error } = await supabase
+    if (authUserId) {
+      await syncPendingLocalScores(authUserId);
+    }
+
+    const sessionScores = getSessionScores();
+
+    let dbSubs: ScoreSubmission[] = [];
+    let supabaseAvailable = false;
+
+    const [publicRes, serverScores] = await Promise.all([
+      supabase
         .from('public_scores')
         .select('*')
-        .order('submitted_at', { ascending: false });
+        .order('submitted_at', { ascending: false }),
+      fetchServerPublicScores(),
+    ]);
 
-      if (!error && data) {
-        const submissions: ScoreSubmission[] = (data || []).map((row) => ({
-          id: row.id,
-          examId: row.exam_id,
-          userId: row.candidate_id || (row.is_own ? (authUserId || 'current_user') : ''),
-          userName: row.candidate_name,
-          marksObtained: Number(row.obtained_marks),
-          totalMarks: Number(row.total_marks),
-          percentage: Number(((row.obtained_marks / row.total_marks) * 100).toFixed(1)),
-          province: row.domicile || row.province || 'All Pakistan',
-          quota: row.quota_category || 'Open Merit',
-          evidenceProvided: row.verification_status === 'Approved',
-          evidenceUrl: undefined,
-          evidenceStatus: row.verification_status === 'Approved' ? 'Verified' : 'Reported',
-          submittedAt: row.submitted_at || new Date().toISOString().replace('T', ' ').slice(0, 16),
-          isFlagged: false,
-          flagReason: undefined,
-        }));
-
-        for (const b of initialSubmissions) {
-          if (!submissions.some((s) => s.examId === b.examId && s.userId === b.userId)) {
-            submissions.push(b);
-          }
-        }
-
-        for (const sub of sessionScores) {
-          const alreadyInDb = submissions.some(
-            (s) =>
-              s.examId === sub.examId &&
-              (s.id === sub.id || (s.userId && (s.userId === sub.userId || s.userId === 'current_user')))
-          );
-          if (!alreadyInDb) {
-            submissions.push(sub);
-          }
-        }
-        return { data: submissions };
-      }
-    } catch {
-      // View unmigrated
+    if (!publicRes.error && publicRes.data) {
+      supabaseAvailable = true;
+      dbSubs = publicRes.data.map((row) => ({
+        id: row.id,
+        examId: row.exam_id,
+        userId: row.candidate_id || (row.is_own ? (authUserId || 'current_user') : `anon_${row.id}`),
+        userName: row.candidate_name,
+        marksObtained: Number(row.obtained_marks),
+        totalMarks: Number(row.total_marks),
+        percentage: Number(((row.obtained_marks / row.total_marks) * 100).toFixed(1)),
+        province: row.domicile || row.province || 'All Pakistan',
+        quota: row.quota_category || 'Open Merit',
+        evidenceProvided: row.verification_status === 'Approved',
+        evidenceUrl: undefined,
+        evidenceStatus: row.verification_status === 'Approved' ? 'Verified' : 'Reported',
+        submittedAt: row.submitted_at || new Date().toISOString().replace('T', ' ').slice(0, 16),
+        isFlagged: false,
+        flagReason: undefined,
+        isOwn: Boolean(row.is_own || (authUserId && row.candidate_id === authUserId)),
+      }));
     }
 
-    // Fallback: only session scores + any initialSubmissions
-    const merged: ScoreSubmission[] = [...sessionScores];
-    for (const b of initialSubmissions) {
-      if (!merged.some((m) => m.examId === b.examId && m.userId === b.userId)) {
-        merged.push(b);
-      }
-    }
+    const filteredServerScores = supabaseAvailable && dbSubs.length > 0
+      ? serverScores.filter((s) => !s.syncedToSupabase)
+      : serverScores;
+
+    const merged = mergeScoreCollections(
+      [dbSubs, filteredServerScores, initialSubmissions, sessionScores],
+      authUserId
+    );
+
     return { data: merged };
   },
 
   /**
-   * Fetches the candidate's own complete submissions from protected public.scores.
-   * Guarded by RLS (auth.uid() = candidate_id).
+   * Fetches the candidate's own complete submissions from protected public.scores and /api/scores/mine.
    */
   async getUserSubmissions(userId: string): Promise<{ data: ScoreSubmission[]; error?: string }> {
+    await syncPendingLocalScores(userId);
+
     const sessionUserScores = getSessionScores().filter(
       (s) => s.userId === userId || s.userId === 'current_user'
     );
 
-    try {
-      const { data, error } = await supabase
+    const [supabaseRes, serverMine] = await Promise.all([
+      supabase
         .from('scores')
         .select('*')
         .eq('candidate_id', userId)
-        .order('submitted_at', { ascending: false });
+        .order('submitted_at', { ascending: false }),
+      fetchServerMyScores(),
+    ]);
 
-      if (!error && data) {
-        const submissions: ScoreSubmission[] = data.map((row) => ({
+    const dbSubs: ScoreSubmission[] = !supabaseRes.error && supabaseRes.data
+      ? supabaseRes.data.map((row) => ({
           id: row.id,
           examId: row.exam_id,
           userId: row.candidate_id,
@@ -565,20 +712,19 @@ export const scoreService = {
           submittedAt: row.submitted_at || new Date().toISOString().replace('T', ' ').slice(0, 16),
           isFlagged: row.moderation_status === 'Flagged',
           flagReason: row.admin_notes || undefined,
-        }));
+          isOwn: true,
+        }))
+      : [];
 
-        for (const sub of sessionUserScores) {
-          if (!submissions.some((s) => s.examId === sub.examId)) {
-            submissions.push(sub);
-          }
-        }
-        return { data: submissions };
+    // Deduplicate per examId keeping freshest remote source (DB -> server -> session)
+    const byExam = new Map<string, ScoreSubmission>();
+    for (const s of [...dbSubs, ...serverMine, ...sessionUserScores]) {
+      if (!byExam.has(s.examId)) {
+        byExam.set(s.examId, { ...s, isOwn: true });
       }
-    } catch {
-      // Table unmigrated
     }
 
-    return { data: sessionUserScores };
+    return { data: Array.from(byExam.values()) };
   },
 
   /**
@@ -618,6 +764,8 @@ export const scoreService = {
   },
 
   async getUserSubmissionForExam(examId: string, userId: string): Promise<ScoreSubmission | null> {
+    await syncPendingLocalScores(userId);
+
     try {
       const { data, error } = await supabase
         .from('scores')
@@ -644,13 +792,18 @@ export const scoreService = {
           submittedAt: data.submitted_at || new Date().toISOString().replace('T', ' ').slice(0, 16),
           isFlagged: data.moderation_status === 'Flagged',
           flagReason: data.admin_notes || undefined,
+          isOwn: true,
         };
       }
     } catch {
       // Table unmigrated
     }
 
-    // Check session scores cache
+    const serverMine = await fetchServerMyScores(examId);
+    if (serverMine.length > 0) {
+      return serverMine[0];
+    }
+
     const sessionScore = getSessionScores().find(
       (s) => s.examId === examId && (s.userId === userId || s.userId === 'current_user')
     );
@@ -682,7 +835,6 @@ export const scoreService = {
       return { success: false, error: 'Obtained marks must be within 0 and total marks.' };
     }
 
-    // Always create structured ScoreSubmission object for instant session reactivity
     const newScore: ScoreSubmission = {
       id: `sub_${Date.now()}`,
       examId: submission.examId,
@@ -699,9 +851,9 @@ export const scoreService = {
       evidenceStatus: submission.evidenceUrl ? 'Evidence Submitted' : 'Reported',
       submittedAt: new Date().toISOString().replace('T', ' ').slice(0, 16),
       isFlagged: false,
+      isOwn: true,
     };
 
-    // Proactively ensure profile and exam exist in database so foreign keys do not fail
     await ensureDependenciesExist(
       submission.examId,
       submission.candidateId,
@@ -710,13 +862,10 @@ export const scoreService = {
       submission.candidateEmail
     );
 
-    // Verification and moderation statuses matching PostgreSQL CHECK constraints:
-    // CHECK (verification_status IN ('Self-Reported', 'Pending', 'Verified', 'Approved', 'Rejected'))
-    // CHECK (moderation_status IN ('Pending', 'Approved', 'Flagged', 'Removed'))
     const verificationStatus = submission.evidenceUrl ? 'Pending' : 'Self-Reported';
     const moderationStatus = 'Pending';
 
-    const { error } = await supabase.from('scores').upsert(
+    const { error: supabaseError } = await supabase.from('scores').upsert(
       {
         exam_id: submission.examId,
         candidate_id: submission.candidateId,
@@ -735,20 +884,38 @@ export const scoreService = {
       { onConflict: 'exam_id,candidate_id' }
     );
 
-    if (error) {
-      // Save locally only as offline/unmigrated fallback
-      saveSessionScore(newScore);
-      console.warn('Supabase remote score insert notice:', error.message);
+    const serverRes = await postScoreToServer({
+      examId: submission.examId,
+      candidateName: submission.candidateName,
+      obtainedMarks: submission.obtainedMarks,
+      totalMarks: submission.totalMarks,
+      province: submission.province,
+      quotaCategory: submission.quotaCategory,
+      evidenceUrl: submission.evidenceUrl,
+      rollNumber: submission.rollNumber,
+      syncedToSupabase: !supabaseError,
+    });
+
+    if (!supabaseError || serverRes.success) {
+      removeSessionScore(submission.examId, submission.candidateId);
+      return { success: true };
+    }
+
+    if (serverRes.status === 401 || serverRes.status === 403) {
       return {
-        success: true,
-        warning:
-          'Score successfully recorded locally! Note: To permanently sync across all devices, execute the unified_setup.sql in your Supabase SQL Editor.',
+        success: false,
+        error: serverRes.error || 'Please sign in again to save your exam marks.',
       };
     }
 
-    // Clear any stale local session cache once persisted in Supabase
-    removeSessionScore(submission.examId, submission.candidateId);
-    return { success: true };
+    // Both Supabase and server API unreachable (offline fallback only)
+    saveSessionScore(newScore);
+    console.warn('Score persisted to local fallback (remote sync unavailable):', supabaseError?.message, serverRes.error);
+    return {
+      success: true,
+      warning:
+        'Network offline: Score saved temporarily on this device and will sync automatically when connection returns.',
+    };
   },
 
   async updateCandidateScore(

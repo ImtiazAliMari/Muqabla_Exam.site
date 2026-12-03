@@ -11,7 +11,7 @@ import { ReportModal } from './components/exam/ReportModal';
 import { CandidateDashboard } from './components/dashboards/CandidateDashboard';
 import { LoginModal } from './components/auth/LoginModal';
 import { useAuth } from './context/AuthContext';
-import { examService, scoreService } from './services/supabaseService';
+import { examService, scoreService, mergeScoreCollections } from './services/supabaseService';
 import { ExamFolder, ScoreSubmission } from './types';
 import { initialExams, initialSubmissions } from './data/initialData';
 import { Search, Award, Loader2, RefreshCw, Database, Sparkles } from 'lucide-react';
@@ -93,17 +93,22 @@ export default function App() {
         }
       }
 
+      let resolvedUserSubs: ScoreSubmission[] = userSubsRes?.data || [];
+      if (!userSubsRes?.data && currentUser?.id) {
+        const localSubs = await scoreService.getUserSubmissions(currentUser.id);
+        resolvedUserSubs = localSubs.data || [];
+      }
+
+      const mergedAllSubs = mergeScoreCollections(
+        [subsRes.data || [], resolvedUserSubs, initialSubmissions],
+        currentUser?.id || ''
+      );
+
       setAllExams(mergedExams);
-      setAllSubmissions(subsRes.data || []);
+      setAllSubmissions(mergedAllSubs);
+      setUserSubmissions(resolvedUserSubs);
       setIsUsingFallbackCatalog(false);
       setDataError(null);
-
-      if (userSubsRes?.data) {
-        setUserSubmissions(userSubsRes.data);
-      } else if (currentUser?.id) {
-        const localSubs = await scoreService.getUserSubmissions(currentUser.id);
-        setUserSubmissions(localSubs.data || []);
-      }
     } catch (err: any) {
       setAllExams(initialExams);
       setAllSubmissions(initialSubmissions);

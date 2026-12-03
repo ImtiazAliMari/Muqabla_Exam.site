@@ -21,7 +21,7 @@ import {
   Sparkles,
 } from 'lucide-react';
 import { CurrentUser, ExamFolder, ScoreSubmission, NotificationItem } from '../../types';
-import { examService, scoreService, followService, notificationService } from '../../services/supabaseService';
+import { examService, scoreService, followService, notificationService, mergeScoreCollections } from '../../services/supabaseService';
 import { initialExams, initialSubmissions } from '../../data/initialData';
 import { calculateCompetitiveStanding } from '../../services/statsEngine';
 import { LiveSpatialRadar } from '../home/LiveSpatialRadar';
@@ -71,10 +71,14 @@ export const CandidateDashboard: React.FC<CandidateDashboardProps> = ({
           mergedExams.push(init);
         }
       }
-      const finalSubs = (subsRes.data && subsRes.data.length > 0) ? subsRes.data : initialSubmissions;
+      const mergedUserSubs = userSubsRes.data || [];
+      const finalSubs = mergeScoreCollections(
+        [subsRes.data || [], mergedUserSubs, initialSubmissions],
+        currentUser.id
+      );
       setAllExams(mergedExams);
       setAllSubmissions(finalSubs);
-      setUserSubmissions(userSubsRes.data || []);
+      setUserSubmissions(mergedUserSubs);
       setFollowedExamIds(followedIds || []);
       setNotifications(notifsRes.data || []);
       setIsLoading(false);

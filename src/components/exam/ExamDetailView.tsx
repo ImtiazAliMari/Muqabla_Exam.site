@@ -105,13 +105,19 @@ export const ExamDetailView: React.FC<ExamDetailViewProps> = ({
       const benchmarkSubs = initialSubmissions.filter((s) => s.examId === exam.id);
       let finalSubs = [...(scoresRes.data || [])];
       for (const b of benchmarkSubs) {
-        if (!finalSubs.some((s) => s.userId === b.userId)) {
+        if (!finalSubs.some((s) => s.id === b.id || (b.userId && s.userId === b.userId))) {
           finalSubs.push(b);
         }
       }
       if (userSub) {
         finalSubs = finalSubs.filter(
-          (s) => s.id !== userSub.id && s.userId !== userSub.userId && s.userId !== 'current_user'
+          (s) =>
+            !(
+              s.id === userSub.id ||
+              (userSub.userId && s.userId === userSub.userId) ||
+              s.userId === 'current_user' ||
+              s.isOwn
+            )
         );
         finalSubs.unshift(userSub);
       }
@@ -928,7 +934,7 @@ export const ExamDetailView: React.FC<ExamDetailViewProps> = ({
               <tbody className="divide-y divide-slate-800/60 font-mono-numbers">
                 {categorySubmissions.map((sub, index) => {
                   const isUser = Boolean(
-                    currentUser && (sub.userId === currentUser.id || sub.userId === 'current_user')
+                    sub.isOwn || (currentUser && (sub.userId === currentUser.id || sub.userId === 'current_user'))
                   );
                   const rankNumber = index + 1;
 
