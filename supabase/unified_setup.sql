@@ -98,7 +98,7 @@ CREATE TABLE IF NOT EXISTS public.scores (
     evidence_url TEXT,
     evidence_name TEXT,
     verification_status TEXT NOT NULL DEFAULT 'Self-Reported' CHECK (verification_status IN ('Self-Reported', 'Pending', 'Verified', 'Approved', 'Rejected')),
-    moderation_status TEXT NOT NULL DEFAULT 'Pending' CHECK (moderation_status IN ('Pending', 'Approved', 'Flagged', 'Removed')),
+    moderation_status TEXT NOT NULL DEFAULT 'Pending' CHECK (moderation_status IN ('Pending', 'Normal', 'Approved', 'Flagged', 'Under Review', 'Removed')),
     verified_by UUID REFERENCES public.profiles(id) ON DELETE SET NULL,
     verified_at TIMESTAMPTZ,
     admin_notes TEXT,
@@ -119,6 +119,7 @@ CREATE TABLE IF NOT EXISTS public.comments (
     user_role TEXT DEFAULT 'candidate',
     content TEXT NOT NULL,
     likes INTEGER NOT NULL DEFAULT 0,
+    upvotes INTEGER NOT NULL DEFAULT 0,
     created_at TIMESTAMPTZ NOT NULL DEFAULT timezone('utc'::text, now())
 );
 
@@ -128,10 +129,13 @@ CREATE TABLE IF NOT EXISTS public.reports (
     exam_id TEXT NOT NULL REFERENCES public.exams(id) ON DELETE CASCADE,
     score_id UUID REFERENCES public.scores(id) ON DELETE SET NULL,
     reporter_id UUID REFERENCES public.profiles(id) ON DELETE SET NULL,
+    reporter_name TEXT,
     reason TEXT NOT NULL,
     details TEXT,
     status TEXT NOT NULL DEFAULT 'Pending' CHECK (status IN ('Pending', 'Reviewing', 'Resolved', 'Dismissed')),
-    created_at TIMESTAMPTZ NOT NULL DEFAULT timezone('utc'::text, now())
+    admin_notes TEXT,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT timezone('utc'::text, now()),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT timezone('utc'::text, now())
 );
 
 -- 8. FOLLOWED EXAMS TABLE
@@ -147,6 +151,7 @@ CREATE TABLE IF NOT EXISTS public.notifications (
     id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
     user_id UUID NOT NULL REFERENCES public.profiles(id) ON DELETE CASCADE,
     exam_id TEXT REFERENCES public.exams(id) ON DELETE CASCADE,
+    type TEXT DEFAULT 'verified',
     title TEXT NOT NULL,
     message TEXT NOT NULL,
     read BOOLEAN NOT NULL DEFAULT FALSE,
@@ -160,6 +165,7 @@ CREATE TABLE IF NOT EXISTS public.analytics_events (
     user_id UUID,
     visitor_id TEXT,
     event_type TEXT NOT NULL,
+    duration_seconds INTEGER DEFAULT 0,
     metadata JSONB DEFAULT '{}'::jsonb,
     created_at TIMESTAMPTZ NOT NULL DEFAULT timezone('utc'::text, now())
 );
@@ -552,68 +558,94 @@ VALUES
 ),
 (
     'fpsc-inspector-customs-2026',
-    'FPSC Inspector Customs & Intelligence Officer (BS-16) — FBR 2026',
+    'FPSC Inspector Customs / Intelligence Officer (BPS-16) — FBR',
     'Federal Revenue & Intelligence',
     'FPSC',
     '2026-08-15',
-    '2026-09-10',
+    '2026-09-18',
     'Verified',
-    'Federal Board of Revenue (FBR) Inspector Customs Intelligence Officers recruitment screening test.',
+    'Federal Board of Revenue (FBR) Inspector Customs / Intelligence Officer recruitment screening test.',
     100,
     0,
-    78
+    120
 ),
 (
-    'ppsc-tehsildar-revenue-2026',
-    'PPSC Tehsildar & Consolidation Officer (BS-16) — Punjab Revenue 2026',
-    'Provincial Executive & Revenue',
+    'ppsc-lecturer-cs-2026',
+    'PPSC Lecturer Computer Science (BPS-17) — Higher Education',
+    'Higher Education Department Punjab',
     'PPSC',
-    '2026-07-28',
-    '2026-08-25',
+    '2026-09-08',
+    '2026-09-28',
     'Verified',
-    'Punjab Revenue Department Tehsildar and Consolidation Officers recruitment screening.',
+    'Punjab Public Service Commission Lecturer Computer Science (BPS-17) screening examination.',
     100,
     0.25,
-    32
+    35
 ),
 (
-    'spsc-municipal-officer-2026',
-    'SPSC Municipal Officer (BPS-17) — Sindh Local Govt 2026',
-    'Local Government & Administration',
+    'spsc-ad-anticorruption-2026',
+    'SPSC Assistant Director (BPS-17) — Enquiries & Anti-Corruption',
+    'Services, General Administration & Coordination Dept',
     'SPSC',
-    '2026-09-05',
-    '2026-09-30',
+    '2026-08-25',
+    '2026-09-22',
     'Verified',
-    'Sindh Public Service Commission Municipal Officers Grade-17 screening test.',
+    'Sindh Public Service Commission Assistant Director (Enquiries & Anti-Corruption Establishment) test.',
     100,
     0,
-    115
+    24
 ),
 (
     'sts-iba-jest-2026',
-    'STS Junior Elementary School Teacher (JEST BPS-14) — School Education 2026',
+    'STS IBA Sukkur — Junior Elementary School Teacher (JEST BPS-14)',
     'Education & Teaching Cadre',
     'STS',
-    '2026-08-22',
-    '2026-09-15',
-    'Verified',
+    '2026-07-14',
+    '2026-08-05',
+    'Completed',
     'Sukkur IBA Testing Services Junior Elementary School Teachers recruitment screening.',
     100,
     0,
-    320
+    450
 ),
 (
     'fpsc-css-mpt-2026',
-    'FPSC CSS Competitive Examination 2026 (Screening MPT)',
+    'FPSC CSS MPT 2026 (MCQ-Based Preliminary Test)',
     'Federal Civil Superior Services',
     'FPSC',
-    '2026-11-17',
-    '2026-12-05',
-    'Upcoming',
+    '2026-10-18',
+    NULL,
+    'Verified',
     'Preliminary Multiple Choice Questions Based Preliminary Test (MPT) for CSS Examination 2026.',
     200,
     0,
-    250
+    300
+),
+(
+    'kppsc-asi-police-2026',
+    'KPPSC Assistant Sub-Inspector (BPS-11) — KPK Police 2026',
+    'Police Department Khyber Pakhtunkhwa',
+    'KPPSC',
+    '2026-10-02',
+    NULL,
+    'Ongoing',
+    'Khyber Pakhtunkhwa Public Service Commission Assistant Sub-Inspector (BPS-11) screening MCQ test.',
+    100,
+    0,
+    110
+),
+(
+    'hec-hat-scholarship-2026',
+    'HEC Higher Education Aptitude Test (HAT-I) — Scholarships 2026',
+    'Education Testing Council (ETC)',
+    'HEC',
+    '2026-09-12',
+    '2026-09-26',
+    'Verified',
+    'Higher Education Commission Pakistan HAT-I MS/MPhil Admission & Overseas Scholarship Aptitude test.',
+    100,
+    0,
+    150
 )
 ON CONFLICT (id) DO UPDATE SET
     title = EXCLUDED.title,
